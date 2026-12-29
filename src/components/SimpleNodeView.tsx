@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Download, Play, RefreshCw, RotateCw, Server, Square, Terminal, Upload } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Copy, Download, Play, RefreshCw, Rocket, RotateCw, Server, Square, Terminal, Upload } from 'lucide-react';
 import {
   callBitcoinRpc,
   formatBytesCompact,
@@ -11,11 +11,16 @@ import {
   type NodeSnapshot,
 } from '../engine/bitcoinNodeRpc';
 import {
+  checkServerProvisioningStatus,
   controlSystemdUnit,
   detectServerLanIps,
-  getSystemdUnitStatus,
+  generateRandomRpcPassword,
   isCockpitEnvironment,
+  provisionAndStartMiningStack,
+  readBitcoinConfCredentials,
+  updateCkpoolPayoutAddress,
   writeServerFile,
+  type ServerProvisioningStatus,
   type SystemdUnitState,
 } from '../engine/cockpitBridge';
 import type { BitcoinNetwork } from '../engine/bitcoinWallet';
@@ -53,21 +58,30 @@ export const SimpleNodeView: React.FC<SimpleNodeViewProps> = ({
   const [rpcRunning, setRpcRunning] = useState<boolean>(false);
 
   const inCockpit = isCockpitEnvironment();
-  const [bitcoindStatus, setBitcoindStatus] = useState<SystemdUnitState>('unavailable');
-  const [ckpoolStatus, setCkpoolStatus] = useState<SystemdUnitState>('unavailable');
+  const [provStatus, setProvStatus] = useState<ServerProvisioningStatus>({
+    bitcoindInstalled: false,
+    ckpoolInstalled: false,
+    bitcoinConfExists: false,
+    bitcoindService: 'unavailable',
+    ckpoolService: 'unavailable',
+  });
   const [serverLanIps, setServerLanIps] = useState<string[]>([]);
   const [cockpitActionMsg, setCockpitActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [cockpitBusy, setCockpitBusy] = useState<boolean>(false);
+  const [provisioning, setProvisioning] = useState<boolean>(false);
+  const [provisionLogs, setProvisionLogs] = useState<string>('');
+  const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  const bitcoindStatus: SystemdUnitState = provStatus.bitcoindService;
+  const ckpoolStatus: SystemdUnitState = provStatus.ckpoolService;
 
   const refreshCockpitServerState = useCallback(async () => {
     if (!inCockpit) return;
-    const [btcState, ckState, ips] = await Promise.all([
-      getSystemdUnitStatus('bitcoind.service'),
-      getSystemdUnitStatus('ckpool-solo.service'),
+    const [status, ips] = await Promise.all([
+      checkServerProvisioningStatus(),
       detectServerLanIps(),
     ]);
-    setBitcoindStatus(btcState);
-    setCkpoolStatus(ckState);
+    setProvStatus(status);
     setServerLanIps(ips);
   }, [inCockpit]);
 
@@ -75,12 +89,21 @@ export const SimpleNodeView: React.FC<SimpleNodeViewProps> = ({
     void refreshCockpitServerState();
   }, [refreshCockpitServerState]);
 
+  useEffect(() => {
+    if (provisionLogs) {
+      logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [provisionLogs]);
+
   const handleSystemdAction = async (unit: string, action: 'start' | 'stop' | 'restart') => {
     setCockpitBusy(true);
     setCockpitActionMsg(null);
     const res = await controlSystemdUnit(unit, action);
     setCockpitActionMsg({ ok: res.ok, text: res.message });
     await refreshCockpitServerState();
+    if (res.ok && action !== 'stop' && unit === 'bitcoind.service') {
+      window.setTimeout(() => onSyncNow(), 1500);
+    }
     setCockpitBusy(false);
   };
 
@@ -89,6 +112,93 @@ export const SimpleNodeView: React.FC<SimpleNodeViewProps> = ({
     setCockpitActionMsg(null);
     const res = await writeServerFile('/etc/bitcoin/bitcoin.conf', content);
     setCockpitActionMsg({ ok: res.ok, text: res.message });
+    await refreshCockpitServerState();
+    setCockpitBusy(false);
+  };
+
+  const handleProvisionAndStart = async () => {
+    if (!payoutAddress) {
+      setCockpitActionMsg({
+        ok: false,
+        text: 'Create or select a Bitcoin wallet first so solo mining rewards have a payout address.',
+      });
+      return;
+    }
+
+    setProvisioning(true);
+    setCockpitBusy(true);
+    setCockpitActionMsg(null);
+    setProvisionLogs('Starting automated Fedora node & solo Stratum setup...\n');
+
+    // Reuse existing /etc/bitcoin/bitcoin.conf password if present, or generate a strong one
+    let rpcUser = config.rpcUser.trim() || 'vkhash';
+    let rpcPassword = config.rpcPassword.trim();
+    if (!rpcPassword) {
+      const existing = await readBitcoinConfCredentials();
+      if (existing?.rpcPassword) {
+        rpcPassword = existing.rpcPassword;
+        if (existing.rpcUser) rpcUser = existing.rpcUser;
+      } else {
+        rpcPassword = generateRandomRpcPassword();
+      }
+    }
+
+    const updatedConfig: NodeRpcConfig = {
+      ...config,
+      host: config.host.trim() || '127.0.0.1',
+      rpcUser,
+      rpcPassword,
+    };
+    onChangeConfig(updatedConfig);
+
+    const res = await provisionAndStartMiningStack(
+      {
+        rpcUser,
+        rpcPassword,
+        rpcPort: updatedConfig.port,
+        stratumPort: updatedConfig.stratumPort,
+        prunedMb: updatedConfig.prunedMb,
+        network: updatedConfig.network,
+        payoutAddress,
+      },
+      (chunk) => {
+        setProvisionLogs((prev) => prev + chunk);
+      },
+    );
+
+    setCockpitActionMsg({ ok: res.ok, text: res.message });
+    await refreshCockpitServerState();
+    setProvisioning(false);
+    setCockpitBusy(false);
+
+    if (res.ok) {
+      window.setTimeout(() => onSyncNow(), 1500);
+    }
+  };
+
+  const handleUpdatePayout = async () => {
+    if (!payoutAddress) {
+      setCockpitActionMsg({ ok: false, text: 'Create or select a wallet first.' });
+      return;
+    }
+    setCockpitBusy(true);
+    setCockpitActionMsg(null);
+    let rpcUser = config.rpcUser.trim() || 'vkhash';
+    let rpcPassword = config.rpcPassword.trim();
+    if (!rpcPassword) {
+      const existing = await readBitcoinConfCredentials();
+      if (existing?.rpcPassword) rpcPassword = existing.rpcPassword;
+      if (existing?.rpcUser) rpcUser = existing.rpcUser;
+    }
+    const res = await updateCkpoolPayoutAddress({
+      rpcUser,
+      rpcPassword,
+      rpcPort: config.port,
+      stratumPort: config.stratumPort,
+      payoutAddress,
+    });
+    setCockpitActionMsg({ ok: res.ok, text: res.message });
+    await refreshCockpitServerState();
     setCockpitBusy(false);
   };
 
@@ -392,7 +502,7 @@ export const SimpleNodeView: React.FC<SimpleNodeViewProps> = ({
         </div>
       </section>
 
-      {/* Fedora Cockpit Server Controls (live systemd + LAN IP + config deploy) */}
+      {/* Fedora Cockpit Server Controls (live systemd + LAN IP + one-click provisioning) */}
       {inCockpit && (
         <section className="rounded-lg border border-slate-800 bg-[#111620] p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -401,20 +511,86 @@ export const SimpleNodeView: React.FC<SimpleNodeViewProps> = ({
               <div>
                 <h2 className="text-sm font-semibold text-slate-100">Fedora Server Controls (Cockpit)</h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Manage local systemd services and detect this headless server&apos;s LAN IP for your Bitaxe fleet.
+                  One-click install &amp; launch for Bitcoin Core + CKPool Solo Stratum, plus live systemd controls.
                 </p>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void refreshCockpitServerState()}
-              disabled={cockpitBusy}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#0A0D12] text-slate-200 hover:border-slate-500 disabled:opacity-50 cursor-pointer"
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void refreshCockpitServerState()}
+                disabled={cockpitBusy}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#0A0D12] text-slate-200 hover:border-slate-500 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${cockpitBusy ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+
+              {provStatus.ckpoolInstalled && payoutAddress && (
+                <button
+                  type="button"
+                  onClick={() => void handleUpdatePayout()}
+                  disabled={cockpitBusy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#0A0D12] text-amber-300 hover:border-amber-500/50 disabled:opacity-50 cursor-pointer"
+                  title={`Set CKPool payout address to ${payoutAddress}`}
+                >
+                  <span>Sync Payout Address</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleProvisionAndStart()}
+                disabled={cockpitBusy || !payoutAddress}
+                className="inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold rounded-md bg-amber-500 text-slate-950 hover:bg-amber-400 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <Rocket className={`w-3.5 h-3.5 ${provisioning ? 'animate-pulse' : ''}`} />
+                <span>
+                  {provisioning
+                    ? 'Installing & Starting...'
+                    : provStatus.bitcoindInstalled && provStatus.ckpoolInstalled && provStatus.bitcoinConfExists
+                      ? 'Reconfigure & Start Node + Mining'
+                      : 'Install & Start Node + Mining'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {!payoutAddress && (
+            <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              Create or select a wallet in the <strong>Wallet</strong> tab first so solo mining block rewards have a payout address.
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+            <span
+              className={`px-2 py-0.5 rounded border ${
+                provStatus.bitcoindInstalled
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-slate-700 bg-[#0A0D12] text-slate-400'
+              }`}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${cockpitBusy ? 'animate-spin' : ''}`} />
-              <span>Refresh Services</span>
-            </button>
+              bitcoind: {provStatus.bitcoindInstalled ? 'installed' : 'not installed'}
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded border ${
+                provStatus.ckpoolInstalled
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-slate-700 bg-[#0A0D12] text-slate-400'
+              }`}
+            >
+              ckpool-solo: {provStatus.ckpoolInstalled ? 'installed' : 'not installed'}
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded border ${
+                provStatus.bitcoinConfExists
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-slate-700 bg-[#0A0D12] text-slate-400'
+              }`}
+            >
+              /etc/bitcoin/bitcoin.conf: {provStatus.bitcoinConfExists ? 'present' : 'missing'}
+            </span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -513,6 +689,27 @@ export const SimpleNodeView: React.FC<SimpleNodeViewProps> = ({
               }`}
             >
               {cockpitActionMsg.text}
+            </div>
+          )}
+
+          {provisionLogs && (
+            <div className="rounded-md border border-slate-800 bg-[#0A0D12] overflow-hidden">
+              <div className="px-3 py-1.5 border-b border-slate-800 flex items-center justify-between text-[11px] font-mono text-slate-400">
+                <span>Server Provisioning Output</span>
+                {!provisioning && (
+                  <button
+                    type="button"
+                    onClick={() => setProvisionLogs('')}
+                    className="text-slate-500 hover:text-slate-300 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              <pre className="p-3 text-[11px] font-mono text-slate-300 overflow-x-auto max-h-60 leading-relaxed whitespace-pre-wrap">
+                {provisionLogs}
+                <div ref={logEndRef} />
+              </pre>
             </div>
           )}
         </section>

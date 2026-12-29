@@ -20,7 +20,7 @@ import {
   type NodeRpcConfig,
   type NodeSnapshot,
 } from '../engine/bitcoinNodeRpc';
-import { isCockpitEnvironment } from '../engine/cockpitBridge';
+import { isCockpitEnvironment, readBitcoinConfCredentials } from '../engine/cockpitBridge';
 import {
   deriveWalletFromSeed,
   encryptSeedWithPassphrase,
@@ -308,6 +308,28 @@ export default function VkHashNodeApp() {
 
   useEffect(() => {
     mountedRef.current = true;
+    if (!isCockpitEnvironment()) return;
+    let cancelled = false;
+    void (async () => {
+      const creds = await readBitcoinConfCredentials();
+      if (cancelled || !creds?.rpcPassword) return;
+      setNodeConfig((prev) => {
+        if (prev.rpcPassword) return prev;
+        const next: NodeRpcConfig = {
+          ...prev,
+          rpcUser: creds.rpcUser || prev.rpcUser,
+          rpcPassword: creds.rpcPassword || prev.rpcPassword,
+          port: creds.port || prev.port,
+        };
+        void fetchFullNodeSnapshot(next).then((snap) => {
+          if (!cancelled) setNodeSnapshot(snap);
+        });
+        return next;
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const activeWallet = useMemo(
