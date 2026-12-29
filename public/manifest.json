@@ -1,0 +1,14 @@
+{
+  "version": 0,
+  "requires": {
+    "cockpit": "250"
+  },
+  "menu": {
+    "vkhash": {
+      "label": "VkHash Miner & Node",
+      "path": "index.html",
+      "order": 45
+    }
+  },
+  "content-security-policy": "default-src 'self' 'unsafe-inline'; connect-src 'self' http: https:; img-src 'self' data:;"
+}
