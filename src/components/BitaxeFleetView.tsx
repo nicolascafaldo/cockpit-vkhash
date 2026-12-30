@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Plus, RefreshCw, Send, Trash2 } from 'lucide-react';
 import {
   createDefaultSixBitaxeFleet,
@@ -8,6 +8,7 @@ import {
   type BitaxeEdition,
   type NodeRpcConfig,
 } from '../engine/bitcoinNodeRpc';
+import { detectServerLanIps, isCockpitEnvironment } from '../engine/cockpitBridge';
 
 interface BitaxeFleetViewProps {
   devices: BitaxeDevice[];
@@ -31,8 +32,18 @@ export const BitaxeFleetView: React.FC<BitaxeFleetViewProps> = ({
   const [pushingId, setPushingId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [serverLanIp, setServerLanIp] = useState<string>('');
 
-  const stratumHost = nodeConfig.host.trim() || '192.168.1.50';
+  useEffect(() => {
+    if (!isCockpitEnvironment()) return;
+    void detectServerLanIps().then((ips) => {
+      if (ips.length > 0) setServerLanIp(ips[0]);
+    });
+  }, []);
+
+  const rawHost = nodeConfig.host.trim();
+  const isLocalHost = !rawHost || rawHost === '127.0.0.1' || rawHost === 'localhost';
+  const stratumHost = isLocalHost ? (serverLanIp || '192.168.1.50') : rawHost;
   const stratumPort = nodeConfig.stratumPort || 3333;
   const sampleWorker = `${payoutAddress || '<CREATE_WALLET_ADDRESS>'}.bitaxe-w1`;
 
@@ -354,10 +365,15 @@ export const BitaxeFleetView: React.FC<BitaxeFleetViewProps> = ({
                           className="w-32 px-2 py-1 text-xs font-mono rounded bg-[#0A0D12] border border-slate-800 text-slate-200 focus:outline-none focus:border-amber-500/70"
                         />
                       </td>
-                      <td className="py-2.5 px-4 font-sans whitespace-nowrap">
+                      <td className="py-2.5 px-4 font-sans">
                         <span className={d.online ? 'text-emerald-400' : 'text-slate-400'}>
                           {d.online ? 'Online' : d.error ? 'Unreachable' : 'Not Polled'}
                         </span>
+                        {!d.online && d.error && (
+                          <div className="text-[11px] text-rose-400/80 max-w-[200px] truncate" title={d.error}>
+                            {d.error}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-4 text-right text-slate-200">
                         {d.hashRateGh !== null ? `${d.hashRateGh.toFixed(0)} GH/s` : '—'}

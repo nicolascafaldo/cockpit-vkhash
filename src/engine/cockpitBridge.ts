@@ -99,22 +99,58 @@ export async function bridgeHttpRequest(opts: BridgeHttpRequestOptions): Promise
   const method = opts.method ?? 'GET';
   const timeoutMs = opts.timeoutMs ?? 5000;
 
-  if (isCockpitEnvironment() && window.cockpit?.http) {
-    const client = window.cockpit.http(port, {
-      address: host,
-      ...(protocol === 'https' ? { tls: {} } : {}),
-    });
+  if (isCockpitEnvironment()) {
+    const isLocalhost = host === '127.0.0.1' || host === 'localhost' || host === '::1';
 
-    return await new Promise<BridgeHttpResponse>((resolve, reject) => {
-      let settled = false;
-      let responseStatus = 200;
-
-      const req = client.request({
+    if (!isLocalhost && window.cockpit?.spawn) {
+      const url = `${protocol}://${host}:${port}${path}`;
+      const args = [
+        'curl',
+        '-sS',
+        '--max-time',
+        String(Math.max(1, Math.ceil(timeoutMs / 1000))),
+        '-X',
         method,
-        path,
-        headers: opts.headers ?? {},
-        ...(opts.body !== undefined ? { body: opts.body } : {}),
+        '-w',
+        '\n%{http_code}',
+      ];
+      if (opts.headers) {
+        for (const [k, v] of Object.entries(opts.headers)) {
+          args.push('-H', `${k}: ${v}`);
+        }
+      }
+      if (opts.body !== undefined) {
+        args.push('--data-raw', opts.body);
+      }
+      args.push(url);
+
+      const raw = await window.cockpit.spawn(args, { err: 'message' });
+      const lastNewline = raw.lastIndexOf('\n');
+      if (lastNewline === -1) {
+        return { status: 200, body: raw };
+      }
+      const statusStr = raw.slice(lastNewline + 1).trim();
+      const body = raw.slice(0, lastNewline);
+      const status = /^\d+$/.test(statusStr) ? Number(statusStr) : 200;
+      return { status, body };
+    }
+
+    if (window.cockpit?.http) {
+      const client = window.cockpit.http(port, {
+        address: host,
+        ...(protocol === 'https' ? { tls: {} } : {}),
       });
+
+      return await new Promise<BridgeHttpResponse>((resolve, reject) => {
+        let settled = false;
+        let responseStatus = 200;
+
+        const req = client.request({
+          method,
+          path,
+          headers: opts.headers ?? {},
+          ...(opts.body !== undefined ? { body: opts.body } : {}),
+        });
 
       const timer = window.setTimeout(() => {
         if (!settled) {
@@ -161,6 +197,7 @@ export async function bridgeHttpRequest(opts: BridgeHttpRequestOptions): Promise
         },
       );
     });
+    }
   }
 
   // Standalone browser fallback
