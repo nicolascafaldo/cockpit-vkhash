@@ -1,4 +1,4 @@
-# cockpit-vkhash
+# vkhash | fedora-server cockpit fork
 
 **Fedora Cockpit plugin** fork of [VkHash](https://github.com/nicolascafaldo/bitaxe-mining-setup) — run the complete VkHash UI from your **headless Fedora Server** over `https://<server-ip>:9090` with zero CORS issues, zero mixed-content blocks, and native server-side LAN polling.
 
